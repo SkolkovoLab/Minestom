@@ -213,6 +213,13 @@ public class PlayerSocketConnection extends PlayerConnection implements ViaPacke
     }
 
     @Override
+    public void transformFailed(RuntimeException cause) {
+        LOGGER.warn("ViaVersion transform failed for {} (version {}), kicking", remoteAddress, viaConnection.clientVersion(), cause);
+        setCloseReason("via transform error: " + cause.getClass().getSimpleName() + ": " + cause.getMessage());
+        kickOnError("Protocol translation error");
+    }
+
+    @Override
     public void dispatchInjectedServerbound(byte[] idAndData) {
         // Buffers from PACKET_POOL are created with MinecraftServer.process() registries, identical to
         // readBuffer's, so the framed payload reads back with the right registries without an extra setter.

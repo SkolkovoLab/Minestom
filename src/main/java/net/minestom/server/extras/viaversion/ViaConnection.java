@@ -13,7 +13,6 @@ import com.viaversion.viaversion.protocol.ProtocolPipelineImpl;
 import io.netty.buffer.ByteBuf;
 import io.netty.buffer.Unpooled;
 import io.netty.channel.embedded.EmbeddedChannel;
-import io.netty.handler.codec.CodecException;
 import net.minestom.server.network.NetworkBuffer;
 import org.jetbrains.annotations.ApiStatus;
 import org.jetbrains.annotations.Nullable;
@@ -42,6 +41,7 @@ public final class ViaConnection {
     // Heap scratch reused by every transform; guarded by lock.
     private ByteBuf work = Unpooled.buffer(INITIAL_CAPACITY);
     private boolean closed; // guarded by lock
+    private boolean failed; // guarded by lock
 
     ViaConnection(ViaPacketSink sink) {
         this.sink = sink;
@@ -134,9 +134,15 @@ public final class ViaConnection {
                     this.user.transformOutgoing(buffer, CancelEncoderException::generate);
                 }
                 return readBytes(buffer);
-            } catch (CodecException exception) {
-                if (!(exception instanceof CancelCodecException)) throw exception;
-                return null; // Via fully handled or dropped this packet.
+            } catch (RuntimeException exception) {
+                if (exception instanceof CancelCodecException) return null; // Via fully handled or dropped it.
+                // Via's per-connection state is now inconsistent with what the client has seen, so the
+                // connection cannot continue; drop this packet and let the sink end it with a reason.
+                if (!this.failed) {
+                    this.failed = true;
+                    this.sink.transformFailed(exception);
+                }
+                return null;
             } finally {
                 this.drainInjected(injected);
                 // Don't keep a one-off huge packet's capacity for the connection's lifetime.

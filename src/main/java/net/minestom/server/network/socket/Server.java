@@ -20,26 +20,13 @@ import java.nio.channels.ClosedChannelException;
 import java.nio.channels.ServerSocketChannel;
 import java.nio.channels.SocketChannel;
 import java.nio.file.Files;
-import java.util.concurrent.Executors;
-import java.util.concurrent.ScheduledExecutorService;
-import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicReference;
 
 import static net.minestom.server.ServerFlag.HAPROXY_ENABLED;
 
 public final class Server {
     private static final Logger log = LoggerFactory.getLogger(Server.class);
-    // How long a half-closed connection may wait for the client to answer our FIN before we close anyway.
-    private static final long CLOSE_LINGER_MILLIS = Long.getLong("minestom.close-linger-millis", 30_000);
-
     private volatile boolean stop;
-
-    // Bounds the half-close above; a client that never answers the FIN must not pin a socket forever.
-    private final ScheduledExecutorService closeWatchdog = Executors.newSingleThreadScheduledExecutor(runnable -> {
-        Thread thread = new Thread(runnable, "Ms-Socket-Close-Watchdog");
-        thread.setDaemon(true);
-        return thread;
-    });
 
     private final PacketParser.Client packetParser;
 
@@ -92,45 +79,64 @@ public final class Server {
         var initBuilder = Thread.ofVirtual().name("Ms-Socket-Parser", 0);
         Thread.ofVirtual().name("Ms-Socket-Server").start(() -> {
             while (!stop) {
+                SocketChannel client = null;
                 try {
-                    final SocketChannel client = serverSocket.accept();
-                    configureSocket(client);
-                    initBuilder.start(() -> {
-                        try {
-                            boolean haproxy = false;
-                            SocketAddress remoteAddress = client.getRemoteAddress();
-                            if (HAPROXY_ENABLED) {
-                                remoteAddress = HaProxyParser.parseProxyProtocol(client);
-                                if (remoteAddress == null) {
-                                    client.close();
-                                    return;
-                                }
-                                haproxy = true;
-                            }
-                            AtomicReference<PlayerSocketConnection> reference = new AtomicReference<>(null);
-                            Thread readThread = readBuilder.unstarted(() -> playerReadLoop(reference.get()));
-                            Thread writeThread = writeBuilder.unstarted(() -> playerWriteLoop(reference.get()));
-                            PlayerSocketConnection connection = new PlayerSocketConnection(client, remoteAddress, readThread, writeThread, haproxy);
-                            reference.set(connection);
-                            readThread.start();
-                            writeThread.start();
-                        } catch (AsynchronousCloseException ignored) {
-                            // We are exiting, bye bye!
-                        } catch (IOException e) {
-                            log.error("Error while init player", e);
-                            try {
-                                client.close();
-                            } catch (IOException ignored) {
-                            }
-                        }
-                    });
-                } catch (AsynchronousCloseException ignored) {
-                    // We are exiting, bye bye!
-                } catch (IOException e) {
-                    throw new RuntimeException(e);
+                    client = serverSocket.accept();
+                    final SocketChannel accepted = client;
+                    configureSocket(accepted);
+                    initBuilder.start(() -> initConnection(accepted, readBuilder, writeBuilder));
+                } catch (ClosedChannelException e) {
+                    if (stop || !serverSocket.isOpen()) break; // We are exiting, bye bye!
+                    closeQuietly(client);
+                } catch (Throwable e) {
+                    // One bad client (reset before configuration, fd exhaustion, ...) must not stop the
+                    // accept loop: nobody could connect afterwards.
+                    closeQuietly(client);
+                    if (stop || !serverSocket.isOpen()) break;
+                    log.warn("Failed to accept connection", e);
+                    try {
+                        Thread.sleep(100); // do not spin on a persistent failure such as EMFILE
+                    } catch (InterruptedException ignored) {
+                        break;
+                    }
                 }
             }
         });
+    }
+
+    private void initConnection(SocketChannel client, Thread.Builder readBuilder, Thread.Builder writeBuilder) {
+        try {
+            boolean haproxy = false;
+            SocketAddress remoteAddress = client.getRemoteAddress();
+            if (HAPROXY_ENABLED) {
+                remoteAddress = HaProxyParser.parseProxyProtocol(client);
+                if (remoteAddress == null) {
+                    client.close();
+                    return;
+                }
+                haproxy = true;
+            }
+            AtomicReference<PlayerSocketConnection> reference = new AtomicReference<>(null);
+            Thread readThread = readBuilder.unstarted(() -> playerReadLoop(reference.get()));
+            Thread writeThread = writeBuilder.unstarted(() -> playerWriteLoop(reference.get()));
+            PlayerSocketConnection connection = new PlayerSocketConnection(client, remoteAddress, readThread, writeThread, haproxy);
+            reference.set(connection);
+            readThread.start();
+            writeThread.start();
+        } catch (ClosedChannelException ignored) {
+            // Client left (or we are exiting) before the connection was set up.
+        } catch (Throwable e) {
+            log.warn("Error while init player", e);
+            closeQuietly(client);
+        }
+    }
+
+    private static void closeQuietly(SocketChannel client) {
+        if (client == null) return;
+        try {
+            client.close();
+        } catch (IOException ignored) {
+        }
     }
 
     private void configureSocket(SocketChannel channel) throws IOException {
@@ -158,9 +164,10 @@ public final class Server {
                     connection.disconnect();
                     break;
                 } catch (Throwable e) {
-                    boolean isExpected = e instanceof SocketException && "Connection reset".equals(e.getMessage());
+                    // Reset, timeout, broken pipe: the client is gone, nothing to kick.
+                    boolean isExpected = e instanceof IOException;
                     if (isExpected) {
-                        connection.setCloseReason("client reset");
+                        connection.setCloseReason("client io error: " + e.getMessage());
                         connection.disconnect();
                     } else {
                         MinecraftServer.getExceptionManager().handleException(e);
@@ -195,7 +202,7 @@ public final class Server {
                 connection.disconnect();
                 break;
             } catch (Throwable e) {
-                boolean isExpected = e instanceof IOException && "Broken pipe".equals(e.getMessage());
+                boolean isExpected = e instanceof IOException;
                 if (!isExpected) MinecraftServer.getExceptionManager().handleException(e);
 
                 connection.setCloseReason("write error: " + e.getClass().getSimpleName() + ": " + e.getMessage());
@@ -204,14 +211,12 @@ public final class Server {
             }
             if (failed || !connection.isOnline()) {
                 try {
-                    if (!failed) connection.flushSync();
+                    // The disconnect packet may sit behind more than one buffer of queued packets.
+                    if (!failed) connection.flushRemaining();
                     // Half-close only: FIN lets the client read everything we just flushed, including the
-                    // disconnect reason. The reader closes for real once the client answers.
+                    // disconnect reason. The reader closes for real once the client answers, or the
+                    // watchdog armed by PlayerSocketConnection#disconnect does.
                     connection.finishOutput();
-                    closeWatchdog.schedule(() -> {
-                        connection.setCloseReason("close linger expired, client did not close");
-                        connection.closeChannel();
-                    }, CLOSE_LINGER_MILLIS, TimeUnit.MILLISECONDS);
                     break;
                 } catch (IOException e) {
                     connection.closeChannel();
@@ -228,7 +233,6 @@ public final class Server {
 
     public void stop() {
         this.stop = true;
-        this.closeWatchdog.shutdownNow();
         try {
             if (serverSocket != null) {
                 this.serverSocket.close();

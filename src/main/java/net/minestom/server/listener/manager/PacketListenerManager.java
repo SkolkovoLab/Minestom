@@ -155,6 +155,9 @@ public final class PacketListenerManager {
         } catch (Exception e) {
             // Packet is likely invalid
             MinecraftServer.getExceptionManager().handleException(e);
+            // Outside play a failed handler leaves the handshake/login/configuration half done and the client
+            // waiting forever; end it with a reason. Play listeners are plugin code and stay non-fatal.
+            if (currState != ConnectionState.PLAY) connection.kickOnError("Internal server error: " + e.getClass().getSimpleName());
             return false;
         }
     }

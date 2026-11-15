@@ -149,6 +149,18 @@ public abstract class PlayerConnection {
     }
 
     /**
+     * Kicks with a reason when the state has a disconnect packet; always disconnects.
+     */
+    public void kickOnError(String message) {
+        final ConnectionState state = getServerState();
+        if (state == ConnectionState.LOGIN || state == ConnectionState.CONFIGURATION || state == ConnectionState.PLAY) {
+            kick(Component.text(message));
+        } else {
+            disconnect();
+        }
+    }
+
+    /**
      * Forcing the player to disconnect.
      */
     public void disconnect() {

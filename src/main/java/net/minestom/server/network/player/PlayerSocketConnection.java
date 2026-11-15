@@ -53,6 +53,9 @@ import java.nio.channels.SocketChannel;
 import java.util.Collection;
 import java.util.Objects;
 import java.util.Set;
+import java.util.concurrent.Executors;
+import java.util.concurrent.RejectedExecutionException;
+import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicLong;
@@ -87,6 +90,17 @@ public class PlayerSocketConnection extends PlayerConnection implements ViaPacke
     private static final long WRITE_BACKOFF_NANOS = TimeUnit.MILLISECONDS.toNanos(
             Long.getLong("minestom.write-backoff-millis", 5));
 
+    // After disconnect() a client that never answers our FIN, or a writer blocked on a client that stopped
+    // reading, must not pin the socket forever.
+    private static final long CLOSE_LINGER_MILLIS = Long.getLong("minestom.close-linger-millis", 30_000);
+    // Connections that never reach the point of having a Player (silent or half-open clients) are dropped.
+    private static final long LOGIN_TIMEOUT_MILLIS = Long.getLong("minestom.login-timeout-millis", 30_000);
+    private static final ScheduledExecutorService CLOSE_WATCHDOG = Executors.newSingleThreadScheduledExecutor(runnable -> {
+        Thread thread = new Thread(runnable, "Ms-Socket-Close-Watchdog");
+        thread.setDaemon(true);
+        return thread;
+    });
+
     private final SocketChannel channel;
     private final AtomicBoolean channelClosed = new AtomicBoolean();
     // First recorded reason the connection ended, logged on close.
@@ -116,6 +130,9 @@ public class PlayerSocketConnection extends PlayerConnection implements ViaPacke
     // Index where compression starts, linked to `sentPacketCounter`
     // Used instead of a simple boolean so we can get proper timing for serialization
     private volatile long compressionStart = Long.MAX_VALUE;
+    // SetCompression is queued but not yet written: packets queued before it must still go out uncompressed,
+    // so the real start is fixed by the write thread when it writes the packet.
+    private static final long COMPRESSION_PENDING = Long.MAX_VALUE - 1;
 
     // Write lock as the default behavior of the writing thread is to park itself
     // Requires ServerFlag.FASTER_SOCKET_WRITES to be enabled
@@ -132,6 +149,20 @@ public class PlayerSocketConnection extends PlayerConnection implements ViaPacke
         this.writeThread = writeThread;
         this.readThread = readThread;
         this.haProxy = haProxy;
+        schedule(() -> {
+            if (getPlayer() == null && isOnline()) {
+                setCloseReason("login timeout");
+                disconnect();
+            }
+        }, LOGIN_TIMEOUT_MILLIS);
+    }
+
+    private static void schedule(Runnable task, long delayMillis) {
+        try {
+            CLOSE_WATCHDOG.schedule(task, delayMillis, TimeUnit.MILLISECONDS);
+        } catch (RejectedExecutionException ignored) {
+            // Daemon executor never shuts down; nothing to do.
+        }
     }
 
     public PlayerSocketConnection(SocketChannel channel, SocketAddress remoteAddress, Thread readThread, Thread writeThread) {
@@ -197,9 +228,9 @@ public class PlayerSocketConnection extends PlayerConnection implements ViaPacke
                 MinecraftServer.getPacketListenerManager().processClientPacket(packet, this);
             } else {
                 // To be processed during the next player tick
+                // No Player yet (failed creation) or already gone: nothing to deliver the packet to.
                 final Player player = getPlayer();
-                assert player != null;
-                player.addPacketToQueue(packet);
+                if (player != null) player.addPacketToQueue(packet);
             }
         } catch (Exception e) {
             MinecraftServer.getExceptionManager().handleException(e);
@@ -260,9 +291,9 @@ public class PlayerSocketConnection extends PlayerConnection implements ViaPacke
      */
     public void startCompression() {
         Check.stateCondition(compression(), "Compression is already enabled!");
-        this.compressionStart = sentPacketCounter.get();
         final int threshold = MinecraftServer.getCompressionThreshold();
         Check.stateCondition(threshold == 0, "Compression cannot be enabled because the threshold is equal to 0");
+        this.compressionStart = COMPRESSION_PENDING;
         sendPacket(new SetCompressionPacket(threshold));
     }
 
@@ -693,6 +724,9 @@ public class PlayerSocketConnection extends PlayerConnection implements ViaPacke
             final boolean compressed = sentPacketCounter.get() > compressionStart;
             final boolean success = writeSendable(b, packet, compressed);
             if (success) {
+                if (compressionStart == COMPRESSION_PENDING && packet instanceof SetCompressionPacket) {
+                    compressionStart = sentPacketCounter.get();
+                }
                 sentPacketCounter.getAndIncrement();
                 outgoingNotified = null;
             }
@@ -738,6 +772,21 @@ public class PlayerSocketConnection extends PlayerConnection implements ViaPacke
     public void disconnect() {
         super.disconnect();
         LockSupport.unpark(writeThread);
+        if (disconnectScheduled.compareAndSet(false, true)) {
+            schedule(() -> {
+                setCloseReason("close linger expired, client did not close");
+                closeChannel();
+            }, CLOSE_LINGER_MILLIS);
+        }
+    }
+
+    private final AtomicBoolean disconnectScheduled = new AtomicBoolean();
+
+    /**
+     * Writes everything still queued; used for the final flush of a disconnecting connection.
+     */
+    public void flushRemaining() throws IOException {
+        while (writeLeftover != null || !packetQueue.isEmpty() || !injectedClientbound.isEmpty()) flushSync();
     }
 
     /**
@@ -795,18 +844,6 @@ public class PlayerSocketConnection extends PlayerConnection implements ViaPacke
                     remoteAddress, who, getClientState(), getServerState(), version, closeReason.get());
         } catch (RuntimeException e) {
             LOGGER.warn("Failed to log connection close", e);
-        }
-    }
-
-    /**
-     * Kicks with a reason when the state has a disconnect packet; always disconnects.
-     */
-    public void kickOnError(String message) {
-        final ConnectionState state = getServerState();
-        if (state == ConnectionState.LOGIN || state == ConnectionState.CONFIGURATION || state == ConnectionState.PLAY) {
-            kick(net.kyori.adventure.text.Component.text(message));
-        } else {
-            disconnect();
         }
     }
 

@@ -131,8 +131,9 @@ public class Player extends LivingEntity implements CommandSender, HoverEventSou
     // on what it actually does so am holding off on adding API for this until I understand.
     private static final int DEFAULT_SEA_LEVEL = 63;
 
-    private long lastKeepAlive;
-    private boolean answerKeepAlive;
+    // Written by the reader thread, read by the tick thread.
+    private volatile long lastKeepAlive;
+    private volatile boolean answerKeepAlive;
 
     private final GameProfile gameProfile;
     private String username;

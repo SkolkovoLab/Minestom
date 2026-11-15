@@ -45,6 +45,7 @@ public final class ConnectionManager {
     private static final Logger LOGGER = LoggerFactory.getLogger(ConnectionManager.class);
 
     private static final Component TIMEOUT_TEXT = Component.text("Timeout", NamedTextColor.RED);
+    private static final Component ERROR_TEXT = Component.text("Internal server error", NamedTextColor.RED);
     private static final Component SHUTDOWN_TEXT = Component.text("Server shutting down");
 
     private final CachedPacket cachedTagsPacket = new CachedPacket(() -> Registries.tagsPacket(MinecraftServer.process()));
@@ -175,6 +176,8 @@ public final class ConnectionManager {
         assert ServerFlag.INSIDE_TEST || Thread.currentThread().isVirtual();
         final Player player = playerProvider.createPlayer(connection, gameProfile);
         this.connectionPlayerMap.put(connection, player);
+        // Disconnected while the provider ran: disconnect() found no player to remove, so do it here.
+        if (!connection.isOnline()) this.connectionPlayerMap.remove(connection, player);
         return player;
     }
 
@@ -229,6 +232,11 @@ public final class ConnectionManager {
         if (isFirstConfig) {
             configurationPlayers.add(player);
             keepAlivePlayers.add(player);
+            // disconnect() may have run between the connection check and the add above.
+            if (!player.isOnline()) {
+                forget(player);
+                return;
+            }
         }
         player.sendPacket(PluginMessagePacket.brandPacket(MinecraftServer.getBrandName()));
         // Request known packs immediately, but don't wait for the response until required (sending registry data).
@@ -293,6 +301,10 @@ public final class ConnectionManager {
     public synchronized void removePlayer(PlayerConnection connection) {
         final Player player = this.connectionPlayerMap.remove(connection);
         if (player == null) return;
+        forget(player);
+    }
+
+    private void forget(Player player) {
         this.configurationPlayers.remove(player);
         this.playPlayers.remove(player);
         this.keepAlivePlayers.remove(player);
@@ -321,7 +333,13 @@ public final class ConnectionManager {
         handleKeepAlive(keepAlivePlayers, tickStart);
 
         // Interpret packets for configuration players
-        configurationPlayers.forEach(Player::interpretPacketQueue);
+        for (Player player : configurationPlayers) {
+            try {
+                player.interpretPacketQueue();
+            } catch (Throwable t) {
+                MinecraftServer.getExceptionManager().handleException(t);
+            }
+        }
     }
 
     /**
@@ -336,23 +354,35 @@ public final class ConnectionManager {
             configurationPlayers.add(player);
             player.remove(false);
             player.sendPacket(new StartConfigurationPacket());
+            if (!player.isOnline()) forget(player);
         });
         this.playWaitingPlayers.drain(player -> {
             if (!player.isOnline()) return; // Player disconnected while in queued to join
-            configurationPlayers.remove(player);
-            playPlayers.add(player);
-            keepAlivePlayers.add(player);
+            // A throwing player must not abort the tick (and the rest of the queue) for everyone else.
+            try {
+                configurationPlayers.remove(player);
+                playPlayers.add(player);
+                keepAlivePlayers.add(player);
+                if (!player.isOnline()) { // disconnect() raced with the adds above
+                    forget(player);
+                    return;
+                }
 
-            // This fixes a bug with Geyser. They do not reply to keep alive during config, meaning that
-            // `Player#didAnswerKeepAlive()` will always be false when entering the play state, so a new keep
-            // alive will never be sent and they will disconnect themselves or we will kick them for not replying.
-            player.refreshAnswerKeepAlive(true);
+                // This fixes a bug with Geyser. They do not reply to keep alive during config, meaning that
+                // `Player#didAnswerKeepAlive()` will always be false when entering the play state, so a new keep
+                // alive will never be sent and they will disconnect themselves or we will kick them for not replying.
+                player.refreshAnswerKeepAlive(true);
 
-            // Spawn the player at Player#getRespawnPoint
-            CompletableFuture<Void> spawnFuture = player.UNSAFE_init();
+                // Spawn the player at Player#getRespawnPoint
+                CompletableFuture<Void> spawnFuture = player.UNSAFE_init();
 
-            // Required to get the exact moment the player spawns
-            if (ServerFlag.INSIDE_TEST) spawnFuture.join();
+                // Required to get the exact moment the player spawns
+                if (ServerFlag.INSIDE_TEST) spawnFuture.join();
+            } catch (Throwable t) {
+                MinecraftServer.getExceptionManager().handleException(t);
+                forget(player);
+                player.kick(ERROR_TEXT);
+            }
         });
     }
 

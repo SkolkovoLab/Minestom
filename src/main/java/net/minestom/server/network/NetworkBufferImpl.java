@@ -298,6 +298,8 @@ final class NetworkBufferImpl implements NetworkBuffer {
         assertDummy();
         impl(output).assertReadOnly();
         assertOverflow(start + length);
+        // Frame headers are reserved with advanceWrite, which may already have run past the end.
+        if (output.writableBytes() <= 0) throw new IndexOutOfBoundsException("No room left for compressed data");
 
         ByteBuffer input = bufferSlice((int) start, (int) length);
         ByteBuffer outputBuffer = impl(output).bufferSlice((int) output.writeIndex(), (int) output.writableBytes());

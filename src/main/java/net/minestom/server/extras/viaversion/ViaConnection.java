@@ -41,6 +41,7 @@ public final class ViaConnection {
     private static final int MAX_KEPT_CAPACITY = 1 << 16;
     // Heap scratch reused by every transform; guarded by lock.
     private ByteBuf work = Unpooled.buffer(INITIAL_CAPACITY);
+    private boolean closed; // guarded by lock
 
     ViaConnection(ViaPacketSink sink) {
         this.sink = sink;
@@ -119,6 +120,8 @@ public final class ViaConnection {
                                         Injected injected) {
         final int length = (int) (to - from);
         synchronized (this.lock) {
+            // close() wiped Via's per-connection state (entity trackers etc.), so transforms would NPE.
+            if (this.closed) return null;
             final ByteBuf buffer = this.work;
             buffer.clear();
             buffer.ensureWritable(length);
@@ -188,6 +191,8 @@ public final class ViaConnection {
      */
     public void close() {
         synchronized (this.lock) {
+            if (this.closed) return;
+            this.closed = true;
             // Without a UUID (closed before login success) the connection was never registered,
             // and onDisconnect would NPE on the null key.
             if (this.user.getProtocolInfo().getUuid() != null) {

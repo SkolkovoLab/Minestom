@@ -394,12 +394,22 @@ public class PlayerSocketConnection extends PlayerConnection implements ViaPacke
         // Raw pre-framed buffers carry no packet to translate: unwrap the frames we just wrote and transform
         // them to the client's version, before encryption.
         if (via && sendable instanceof BufferedPacket) {
+            // Via is stateful: a region translated once must not be translated again when the write is retried.
+            byte[] region = regionPendingFor == sendable ? regionPending : null;
+            if (region == null) {
+                region = transformClientboundRegion(buffer, start, compressed);
+                regionPendingFor = sendable;
+                regionPending = region;
+            }
             try {
-                transformClientboundRegion(buffer, start, compressed);
+                buffer.writeIndex(start);
+                buffer.write(NetworkBuffer.RAW_BYTES, region);
             } catch (IndexOutOfBoundsException exception) {
                 buffer.writeIndex(start);
                 return false;
             }
+            regionPendingFor = null;
+            regionPending = null;
         }
         // Encrypt data
         final long length = buffer.writeIndex() - start;
@@ -410,14 +420,19 @@ public class PlayerSocketConnection extends PlayerConnection implements ViaPacke
         return true;
     }
 
+    private SendablePacket regionPendingFor;
+    private byte[] regionPending;
+
     // Translates every frame in [start, writeIndex) to the client's version: unwrap each to its
     // [packet id][payload] body (decompressing if needed), transform it, and re-frame.
-    private void transformClientboundRegion(NetworkBuffer buffer, long start, boolean compressed) {
+    // Returns the re-framed bytes; the caller replaces the region with them.
+    private byte[] transformClientboundRegion(NetworkBuffer buffer, long start, boolean compressed) {
         final ViaConnection viaConnection = this.viaConnection;
         final long end = buffer.writeIndex();
         final int compressionThreshold = compressed ? MinecraftServer.getCompressionThreshold() : 0;
         final long savedReadIndex = buffer.readIndex();
-        final NetworkBuffer scratch = PacketVanilla.PACKET_POOL.get();
+        // Growable: a translation that outgrows the output must not be lost halfway through.
+        final NetworkBuffer scratch = NetworkBuffer.resizableBuffer(Math.max(256, end - start), MinecraftServer.process());
         NetworkBuffer decompressed = null;
         try {
             long cursor = start;
@@ -457,28 +472,29 @@ public class PlayerSocketConnection extends PlayerConnection implements ViaPacke
                 // Packets Via injected while handling this frame (e.g. world_clock before finish_configuration)
                 // must reach the client first, then the transformed frame itself.
                 for (byte[] injected : result.injectedBefore()) {
+                    scratch.ensureWritable(injected.length + (injected.length >> 10) + 32);
                     writeFramedBytes(scratch, injected, compressionThreshold);
                 }
                 final byte[] transformed = result.output();
                 if (transformed != null) {
+                    scratch.ensureWritable(transformed.length + (transformed.length >> 10) + 32);
                     writeFramedBytes(scratch, transformed, compressionThreshold);
                 }
                 cursor = payloadEnd;
             }
-            // Replace the original framed region with the transformed frames.
-            final long newLength = scratch.writeIndex();
-            buffer.writeIndex(start);
-            buffer.ensureWritable(newLength);
-            NetworkBuffer.copy(scratch, 0, buffer, start, newLength);
-            buffer.advanceWrite(newLength);
+            final byte[] out = new byte[(int) scratch.writeIndex()];
+            scratch.copyTo(0, out, 0, out.length);
+            return out;
         } catch (java.util.zip.DataFormatException exception) {
             throw new RuntimeException("Failed to transform clientbound packet with ViaVersion", exception);
         } finally {
             buffer.readIndex(savedReadIndex);
-            PacketVanilla.PACKET_POOL.add(scratch);
             if (decompressed != null) PacketVanilla.PACKET_POOL.add(decompressed);
         }
     }
+
+    // Write-thread only: the packet whose outgoing event already fired, so a retry after overflow does not repeat it.
+    private SendablePacket outgoingNotified;
 
     private boolean writePacketSync(NetworkBuffer buffer, SendablePacket packet, boolean compressed, boolean via) {
         final SendablePacket original = packet;
@@ -486,7 +502,8 @@ public class PlayerSocketConnection extends PlayerConnection implements ViaPacke
         final ConnectionState state = getServerState();
         if (player != null) {
             // Outgoing event
-            if (outgoing.hasListener()) {
+            if (outgoing.hasListener() && outgoingNotified != original) {
+                outgoingNotified = original;
                 final ServerPacket serverPacket = SendablePacket.extractServerPacket(state, packet);
                 if (serverPacket != null) { // Events are not called for buffered packets
                     PlayerPacketOutEvent event = new PlayerPacketOutEvent(player, serverPacket);
@@ -512,13 +529,14 @@ public class PlayerSocketConnection extends PlayerConnection implements ViaPacke
                         setCloseReason("kick: " + PlainTextComponentSerializer.plainText().serialize(disconnect.kickMessage()));
                     }
                     var nextState = PacketVanilla.nextServerState(serverPacket, state);
-                    if (nextState != state) setServerState(nextState);
 
                     if (via) {
                         writeViaPacket(buffer, state, serverPacket, compressionThreshold, original);
                     } else {
                         PacketWriting.writeFramedPacket(buffer, state, serverPacket, compressionThreshold);
                     }
+                    // Only after the frame fit: a retried packet must still be written in its original state.
+                    if (nextState != state) setServerState(nextState);
                     yield true;
                 }
                 case FramedPacket framedPacket when via -> {
@@ -667,7 +685,10 @@ public class PlayerSocketConnection extends PlayerConnection implements ViaPacke
         PacketWriting.writeQueue(buffer, packetQueue, 1, (b, packet) -> {
             final boolean compressed = sentPacketCounter.get() > compressionStart;
             final boolean success = writeSendable(b, packet, compressed);
-            if (success) sentPacketCounter.getAndIncrement();
+            if (success) {
+                sentPacketCounter.getAndIncrement();
+                outgoingNotified = null;
+            }
             return success;
         });
         if (buffer.writeIndex() == 0 && !packetQueue.isEmpty()) {
@@ -689,22 +710,21 @@ public class PlayerSocketConnection extends PlayerConnection implements ViaPacke
     }
 
     private void writeInjectedClientbound(NetworkBuffer buffer) {
-        byte[] idAndData;
-        while ((idAndData = injectedClientbound.poll()) != null) {
-            final long start = buffer.writeIndex();
+        // writeQueue keeps a packet queued (and grows the buffer) until it fits.
+        PacketWriting.writeQueue(buffer, injectedClientbound, 1, (b, idAndData) -> {
+            final long start = b.writeIndex();
             final boolean compressed = sentPacketCounter.get() > compressionStart;
             final int compressionThreshold = compressed ? MinecraftServer.getCompressionThreshold() : 0;
-            // Headroom for the varint headers plus deflate's worst-case growth on incompressible data.
-            buffer.ensureWritable(idAndData.length + (idAndData.length >> 10) + 32);
             final NetworkBuffer content = NetworkBuffer.wrap(idAndData, 0, idAndData.length);
-            PacketWriting.writeFramedRaw(buffer, content, 0, idAndData.length, compressionThreshold);
-            final long length = buffer.writeIndex() - start;
+            PacketWriting.writeFramedRaw(b, content, 0, idAndData.length, compressionThreshold);
+            final long length = b.writeIndex() - start;
             final EncryptionContext encryptionContext = this.encryptionContext;
             if (encryptionContext != null && length > 0) {
-                buffer.cipher(encryptionContext.encrypt(), start, length);
+                b.cipher(encryptionContext.encrypt(), start, length);
             }
             sentPacketCounter.getAndIncrement();
-        }
+            return true;
+        });
     }
 
     @Override

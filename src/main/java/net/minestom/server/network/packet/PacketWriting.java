@@ -83,6 +83,7 @@ public final class PacketWriting {
                                       int compressionThreshold) throws IndexOutOfBoundsException {
         if (compressionThreshold <= 0) {
             final long lengthIndex = buffer.advanceWrite(3);
+            buffer.ensureWritable(bodyLength);
             NetworkBuffer.copy(body, bodyStart, buffer, buffer.writeIndex(), bodyLength);
             buffer.advanceWrite(bodyLength);
             buffer.writeAt(lengthIndex, NetworkBuffer.VAR_INT_3, (int) bodyLength);
@@ -95,6 +96,7 @@ public final class PacketWriting {
         if (compressed) {
             body.compress(bodyStart, bodyLength, buffer);
         } else {
+            buffer.ensureWritable(bodyLength);
             NetworkBuffer.copy(body, bodyStart, buffer, contentStart, bodyLength);
             buffer.advanceWrite(bodyLength);
         }
@@ -231,7 +233,7 @@ public final class PacketWriting {
                 if (written < minWrite) {
                     // Try again with a bigger buffer
                     final long newSize = Math.min(buffer.capacity() * 2, ServerFlag.MAX_PACKET_SIZE);
-                    if (newSize == buffer.capacity()) break; // We reached the maximum size
+                    if (newSize <= buffer.capacity()) break; // We reached the maximum size
                     buffer.resize(newSize);
                 } else {
                     // At least one packet has been written

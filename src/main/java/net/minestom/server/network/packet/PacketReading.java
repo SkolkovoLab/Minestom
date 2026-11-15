@@ -188,7 +188,7 @@ public final class PacketReading {
             return EMPTY_CLIENT_PACKET;
         }
         final int maxPacketSize = maxPacketSize(state);
-        if (packetLength > maxPacketSize) {
+        if (packetLength < 0 || packetLength > maxPacketSize) {
             throw new DataFormatException("Packet too large: " + packetLength);
         }
         // READ PAYLOAD https://minecraft.wiki/w/Minecraft_Wiki:Projects/wiki.vg_merge/Protocol#Packet_format
@@ -206,7 +206,7 @@ public final class PacketReading {
         final long writerEnd = buffer.writeIndex();
         buffer.writeIndex(readerEnd);
         final PacketRegistry<? extends T> registry = parser.stateRegistry(state);
-        final T packet = readFramedPacket(buffer, registry, compressed, via);
+        final T packet = readFramedPacket(buffer, registry, compressed, via, maxPacketSize);
         if (packet == null) {
             // ViaVersion cancelled this packet; consume its bytes and skip it.
             buffer.index(readerEnd, writerEnd);
@@ -220,7 +220,8 @@ public final class PacketReading {
     private static <T> @Nullable T readFramedPacket(NetworkBuffer buffer,
                                                     PacketRegistry<T> registry,
                                                     boolean compressed,
-                                                    @Nullable ViaConnection via) throws DataFormatException {
+                                                    @Nullable ViaConnection via,
+                                                    int maxPacketSize) throws DataFormatException {
         if (!compressed) {
             // No compression format
             return viaReadPayload(buffer, registry, via);
@@ -234,10 +235,17 @@ public final class PacketReading {
 
         // Decompress the packet into the pooled buffer
         // and read the uncompressed packet from it
+        // dataLength is client-controlled: it sizes the pooled buffer and must match the real inflated size.
+        if (dataLength < 0 || dataLength > maxPacketSize) {
+            throw new DataFormatException("Invalid uncompressed length: " + dataLength);
+        }
         NetworkBuffer decompressed = PacketVanilla.PACKET_POOL.get();
         try {
             if (decompressed.capacity() < dataLength) decompressed.resize(dataLength);
-            buffer.decompress(buffer.readIndex(), buffer.readableBytes(), decompressed);
+            final long inflated = buffer.decompress(buffer.readIndex(), buffer.readableBytes(), decompressed);
+            if (inflated != dataLength) {
+                throw new DataFormatException("Uncompressed length mismatch: " + inflated + " != " + dataLength);
+            }
             return viaReadPayload(decompressed, registry, via);
         } finally {
             PacketVanilla.PACKET_POOL.add(decompressed);

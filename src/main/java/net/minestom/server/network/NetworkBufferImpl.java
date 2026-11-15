@@ -155,6 +155,8 @@ final class NetworkBufferImpl implements NetworkBuffer {
     }
 
     public long advanceWrite(long length) {
+        // Header reservations skip the writes' own ensureWritable: never let writeIndex pass capacity.
+        if (length > writableBytes()) ensureWritable(length);
         final long oldWriteIndex = writeIndex;
         writeIndex = oldWriteIndex + length;
         return oldWriteIndex;
@@ -332,6 +334,8 @@ final class NetworkBufferImpl implements NetworkBuffer {
         try {
             inflater.setInput(input);
             final int bytes = inflater.inflate(outputBuffer);
+            // Output full or input truncated: the caller would otherwise see a silently cut payload.
+            if (!inflater.finished()) throw new DataFormatException("Decompressed data does not fit the output buffer or is truncated");
             output.advanceWrite(bytes);
             return bytes;
         } finally {
@@ -346,6 +350,7 @@ final class NetworkBufferImpl implements NetworkBuffer {
     }
 
     private ByteBuffer bufferSlice(int position, int length) {
+        Objects.checkFromIndexSize(position, length, (int) capacity);
         ByteBuffer nioBuffer = this.nioBuffer;
         if (nioBuffer == null) {
             this.nioBuffer = nioBuffer = ByteBuffer.allocateDirect(0).order(ByteOrder.BIG_ENDIAN);

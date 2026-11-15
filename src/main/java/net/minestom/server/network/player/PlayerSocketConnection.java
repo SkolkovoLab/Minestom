@@ -722,7 +722,15 @@ public class PlayerSocketConnection extends PlayerConnection implements ViaPacke
         // Write to buffer
         PacketWriting.writeQueue(buffer, packetQueue, 1, (b, packet) -> {
             final boolean compressed = sentPacketCounter.get() > compressionStart;
-            final boolean success = writeSendable(b, packet, compressed);
+            final long start = b.writeIndex();
+            final boolean success;
+            try {
+                success = writeSendable(b, packet, compressed);
+            } catch (IllegalArgumentException tooBig) { // frame length does not fit the 3-byte VarInt header
+                b.writeIndex(start);
+                dropUnsendable(packet, tooBig.getMessage());
+                return true;
+            }
             if (success) {
                 if (compressionStart == COMPRESSION_PENDING && packet instanceof SetCompressionPacket) {
                     compressionStart = sentPacketCounter.get();
@@ -734,15 +742,43 @@ public class PlayerSocketConnection extends PlayerConnection implements ViaPacke
         });
         if (buffer.writeIndex() == 0 && !packetQueue.isEmpty()) {
             // Nothing could be written even though packets are queued, which means the head packet does not
-            // fit in a max-size buffer and never will. It stays queued (dropping it silently would hide a
-            // protocol bug), but we must not spin on it.
-            backoff();
+            // fit in a max-size buffer and never will: drop it rather than hold the queue forever.
+            final SendablePacket head = packetQueue.poll();
+            if (head != null) dropUnsendable(head, "does not fit a " + buffer.capacity() + " byte buffer");
         }
         // Write to channel
         final boolean success = buffer.writeChannel(channel);
         // Keep the buffer if not fully written
         if (success) PacketVanilla.PACKET_POOL.add(buffer);
         else this.writeLeftover = buffer;
+    }
+
+    private static final long DROP_WARN_INTERVAL_NANOS = 1_000_000_000L;
+    private long lastDropWarn;
+    private int suppressedDropWarns;
+
+    // Write-thread only. The packet counts as written without output: retry caches are reset and the server
+    // state advances as it would have on success, otherwise it desyncs from the client.
+    private void dropUnsendable(SendablePacket packet, String reason) {
+        viaPendingFor = null;
+        viaPending = null;
+        regionPendingFor = null;
+        regionPending = null;
+        outgoingNotified = null;
+        final ConnectionState state = getServerState();
+        final ServerPacket serverPacket = SendablePacket.extractServerPacket(state, packet);
+        if (serverPacket != null) {
+            final ConnectionState next = PacketVanilla.nextServerState(serverPacket, state);
+            if (next != state) setServerState(next);
+        }
+        final long now = System.nanoTime();
+        if (now - lastDropWarn >= DROP_WARN_INTERVAL_NANOS) {
+            LOGGER.warn("Dropped unsendable packet {} for {}: {} ({} similar warnings suppressed)",
+                    serverPacket != null ? serverPacket.getClass().getSimpleName() : packet.getClass().getSimpleName(),
+                    remoteAddress, reason, suppressedDropWarns);
+            lastDropWarn = now;
+            suppressedDropWarns = 0;
+        } else suppressedDropWarns++;
     }
 
     // Yields the carrier thread for a moment instead of retrying a write that cannot make progress yet.

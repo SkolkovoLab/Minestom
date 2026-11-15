@@ -103,8 +103,11 @@ import java.nio.charset.StandardCharsets;
 import java.time.Duration;
 import java.util.*;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.locks.ReentrantLock;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 import java.util.function.Consumer;
 import java.util.function.UnaryOperator;
 
@@ -2156,10 +2159,14 @@ public class Player extends LivingEntity implements CommandSender, HoverEventSou
             packetQueue = playPackets;
 
         final boolean success = packetQueue.offer(packet);
-        if (!success) {
-            kick(Component.text("Too Many Packets", NamedTextColor.RED));
+        if (!success && packetQueue == playPackets && packetOverflow.compareAndSet(false, true)) {
+            LOGGER.warn("Packet queue overflow for {} ({} queued), dropping packets until it drains", getUsername(), playPackets.size());
         }
     }
+
+    // Set by the reader thread while the play queue overflows; the rollback runs from the tick once it drains.
+    private static final Logger LOGGER = LoggerFactory.getLogger(Player.class);
+    private final AtomicBoolean packetOverflow = new AtomicBoolean();
 
     @ApiStatus.Internal
     public void interpretPacketQueue() {
@@ -2173,6 +2180,14 @@ public class Player extends LivingEntity implements CommandSender, HoverEventSou
         final PacketListenerManager manager = MinecraftServer.getPacketListenerManager();
         // This method is NOT thread-safe
         this.playPackets.drain(this::processPlayPacket, ServerFlag.PLAYER_PACKET_PER_TICK);
+        // Dropped packets may have been movement, teleport confirms, slot changes: resync the client. Done only
+        // after the queue drained so stale queued packets cannot undo it.
+        if (packetOverflow.get() && playPackets.isEmpty()) {
+            packetOverflow.set(false);
+            synchronizePositionAfterTeleport(getPosition(), Vec.ZERO, RelativeFlags.NONE, true);
+            sendPacket(new HeldItemChangePacket(getHeldSlot()));
+            inventory.update(this);
+        }
     }
 
     /** Extension point around one native play packet, preserving queue order. */

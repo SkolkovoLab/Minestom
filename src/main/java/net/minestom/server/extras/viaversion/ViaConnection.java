@@ -37,6 +37,10 @@ public final class ViaConnection {
     private final EmbeddedChannel channel;
     private final ViaPacketSink sink;
     private final Object lock = new Object();
+    private static final int INITIAL_CAPACITY = 1024;
+    private static final int MAX_KEPT_CAPACITY = 1 << 16;
+    // Heap scratch reused by every transform; guarded by lock.
+    private ByteBuf work = Unpooled.buffer(INITIAL_CAPACITY);
 
     ViaConnection(ViaPacketSink sink) {
         this.sink = sink;
@@ -75,13 +79,12 @@ public final class ViaConnection {
      * to the server's, returning the new bytes or {@code null} if Via dropped the packet.
      */
     public byte @Nullable [] transformServerbound(NetworkBuffer source, long from, long to) {
-        final List<byte[]> injectedClientbound = new ArrayList<>();
-        final List<byte[]> injectedServerbound = new ArrayList<>();
-        final byte[] output = this.transform(source, from, to, true, injectedClientbound, injectedServerbound);
+        final Injected injected = new Injected();
+        final byte[] output = this.transform(source, from, to, true, injected);
         // Clientbound packets Via emits while handling a serverbound packet have no clientbound packet they
         // must precede, so they ride the normal write queue.
-        for (byte[] packet : injectedClientbound) this.sink.sendInjectedClientbound(packet);
-        for (byte[] packet : injectedServerbound) this.sink.dispatchInjectedServerbound(packet);
+        for (byte[] packet : injected.clientbound) this.sink.sendInjectedClientbound(packet);
+        for (byte[] packet : injected.serverbound) this.sink.dispatchInjectedServerbound(packet);
         return output;
     }
 
@@ -92,54 +95,56 @@ public final class ViaConnection {
      * to the client <i>before</i> the transformed packet, exactly as Via emits them on a real pipeline.
      */
     public ClientboundResult transformClientbound(NetworkBuffer source, long from, long to) {
-        final List<byte[]> injectedClientbound = new ArrayList<>();
-        final List<byte[]> injectedServerbound = new ArrayList<>();
-        final byte[] output = this.transform(source, from, to, false, injectedClientbound, injectedServerbound);
+        final Injected injected = new Injected();
+        final byte[] output = this.transform(source, from, to, false, injected);
         // Serverbound packets injected while translating a clientbound packet (e.g. ViaBackwards' login
         // acknowledgement) are dispatched as if received from the client.
-        for (byte[] packet : injectedServerbound) this.sink.dispatchInjectedServerbound(packet);
-        return new ClientboundResult(injectedClientbound, output);
+        for (byte[] packet : injected.serverbound) this.sink.dispatchInjectedServerbound(packet);
+        return new ClientboundResult(injected.clientbound, output);
+    }
+
+    // Lists stay the shared empty one until Via actually injects something.
+    private static final class Injected {
+        List<byte[]> clientbound = List.of();
+        List<byte[]> serverbound = List.of();
+
+        static List<byte[]> add(List<byte[]> list, byte[] packet) {
+            if (list.isEmpty()) list = new ArrayList<>(2);
+            list.add(packet);
+            return list;
+        }
     }
 
     private byte @Nullable [] transform(NetworkBuffer source, long from, long to, boolean serverbound,
-                                        List<byte[]> injectedClientbound, List<byte[]> injectedServerbound) {
+                                        Injected injected) {
         final int length = (int) (to - from);
-        final byte[] input = new byte[length];
-        source.copyTo(from, input, 0, length);
-
-        byte[] output = null;
-        boolean cancelled = false;
-
-        final ByteBuf buffer = Unpooled.buffer(Math.max(length, 1));
-
-        try {
-            buffer.writeBytes(input);
-
-            synchronized (this.lock) {
-                try {
-                    if (serverbound) {
-                        this.user.transformIncoming(buffer, CancelDecoderException::generate);
-                    } else {
-                        this.user.transformOutgoing(buffer, CancelEncoderException::generate);
-                    }
-                    output = readBytes(buffer);
-                } catch (CodecException exception) {
-                    if (!(exception instanceof CancelCodecException)) throw exception;
-                    cancelled = true; // Via fully handled or dropped this packet.
-                } finally {
-                    this.drainInjected(injectedClientbound, injectedServerbound);
+        synchronized (this.lock) {
+            final ByteBuf buffer = this.work;
+            buffer.clear();
+            buffer.ensureWritable(length);
+            source.copyTo(from, buffer.array(), buffer.arrayOffset(), length);
+            buffer.writerIndex(length);
+            try {
+                if (serverbound) {
+                    this.user.transformIncoming(buffer, CancelDecoderException::generate);
+                } else {
+                    this.user.transformOutgoing(buffer, CancelEncoderException::generate);
                 }
+                return readBytes(buffer);
+            } catch (CodecException exception) {
+                if (!(exception instanceof CancelCodecException)) throw exception;
+                return null; // Via fully handled or dropped this packet.
+            } finally {
+                this.drainInjected(injected);
+                // Don't keep a one-off huge packet's capacity for the connection's lifetime.
+                if (buffer.capacity() > MAX_KEPT_CAPACITY) this.work = Unpooled.buffer(INITIAL_CAPACITY);
             }
-        } finally {
-            buffer.release();
         }
-
-        return cancelled ? null : output;
     }
 
     // Runs Via's pending channel tasks and collects what it injected: outbound packets are clientbound,
     // inbound are serverbound. Called under the lock.
-    private void drainInjected(List<byte[]> clientbound, List<byte[]> serverbound) {
+    private void drainInjected(Injected injected) {
         boolean progressed = true;
 
         while (progressed) {
@@ -149,15 +154,14 @@ public final class ViaConnection {
 
             while ((out = this.channel.readOutbound()) != null) {
                 progressed = true;
-                clientbound.add(readBytes(out));
+                injected.clientbound = Injected.add(injected.clientbound, readBytes(out));
                 out.release();
             }
-
 
             ByteBuf in;
             while ((in = this.channel.readInbound()) != null) {
                 progressed = true;
-                serverbound.add(readBytes(in));
+                injected.serverbound = Injected.add(injected.serverbound, readBytes(in));
                 in.release();
             }
         }

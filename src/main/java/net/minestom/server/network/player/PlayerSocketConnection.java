@@ -16,6 +16,7 @@ import net.minestom.server.network.NetworkBuffer;
 import net.minestom.server.network.packet.PacketParser;
 import net.minestom.server.network.packet.PacketReading;
 import net.minestom.server.network.packet.PacketVanilla;
+import net.minestom.server.network.packet.PacketRegistry;
 import net.minestom.server.network.packet.PacketWriting;
 import net.minestom.server.network.packet.client.ClientPacket;
 import net.minestom.server.network.packet.client.common.ClientCookieResponsePacket;
@@ -381,11 +382,13 @@ public class PlayerSocketConnection extends PlayerConnection implements ViaPacke
 
     private boolean writeSendable(NetworkBuffer buffer, SendablePacket sendable, boolean compressed) {
         final long start = buffer.writeIndex();
-        final boolean result = writePacketSync(buffer, sendable, compressed);
-        if (!result) return false;
-        // ViaVersion: translate the frame(s) we just wrote to the client's version, before encryption.
         final ViaConnection viaConnection = this.viaConnection;
-        if (viaConnection != null && viaConnection.active()) {
+        final boolean via = viaConnection != null && viaConnection.active();
+        final boolean result = writePacketSync(buffer, sendable, compressed, via);
+        if (!result) return false;
+        // Raw pre-framed buffers carry no packet to translate: unwrap the frames we just wrote and transform
+        // them to the client's version, before encryption.
+        if (via && sendable instanceof BufferedPacket) {
             try {
                 transformClientboundRegion(buffer, start, compressed);
             } catch (IndexOutOfBoundsException exception) {
@@ -449,13 +452,11 @@ public class PlayerSocketConnection extends PlayerConnection implements ViaPacke
                 // Packets Via injected while handling this frame (e.g. world_clock before finish_configuration)
                 // must reach the client first, then the transformed frame itself.
                 for (byte[] injected : result.injectedBefore()) {
-                    final NetworkBuffer content = NetworkBuffer.wrap(injected, 0, injected.length, buffer.registries());
-                    PacketWriting.writeFramedRaw(scratch, content, 0, injected.length, compressionThreshold);
+                    writeFramedBytes(scratch, injected, compressionThreshold);
                 }
                 final byte[] transformed = result.output();
                 if (transformed != null) {
-                    final NetworkBuffer content = NetworkBuffer.wrap(transformed, 0, transformed.length, buffer.registries());
-                    PacketWriting.writeFramedRaw(scratch, content, 0, transformed.length, compressionThreshold);
+                    writeFramedBytes(scratch, transformed, compressionThreshold);
                 }
                 cursor = payloadEnd;
             }
@@ -474,7 +475,7 @@ public class PlayerSocketConnection extends PlayerConnection implements ViaPacke
         }
     }
 
-    private boolean writePacketSync(NetworkBuffer buffer, SendablePacket packet, boolean compressed) {
+    private boolean writePacketSync(NetworkBuffer buffer, SendablePacket packet, boolean compressed, boolean via) {
         final Player player = getPlayer();
         final ConnectionState state = getServerState();
         if (player != null) {
@@ -502,7 +503,23 @@ public class PlayerSocketConnection extends PlayerConnection implements ViaPacke
                     var nextState = PacketVanilla.nextServerState(serverPacket, state);
                     if (nextState != state) setServerState(nextState);
 
-                    PacketWriting.writeFramedPacket(buffer, state, serverPacket, compressionThreshold);
+                    if (via) {
+                        writeViaPacket(buffer, state, serverPacket, compressionThreshold);
+                    } else {
+                        PacketWriting.writeFramedPacket(buffer, state, serverPacket, compressionThreshold);
+                    }
+                    yield true;
+                }
+                case FramedPacket framedPacket when via -> {
+                    writeViaPacket(buffer, state, framedPacket.packet(), compressionThreshold);
+                    yield true;
+                }
+                case CachedPacket cachedPacket when via -> {
+                    writeViaPacket(buffer, state, cachedPacket.packet(state), compressionThreshold);
+                    yield true;
+                }
+                case LazyPacket lazyPacket when via -> {
+                    writeViaPacket(buffer, state, lazyPacket.packet(), compressionThreshold);
                     yield true;
                 }
                 case FramedPacket framedPacket -> {
@@ -533,6 +550,32 @@ public class PlayerSocketConnection extends PlayerConnection implements ViaPacke
             buffer.writeIndex(start);
             return false;
         }
+    }
+
+    // Serializes the packet uncompressed, translates it, and frames/compresses the result once straight
+    // into the output buffer; avoids compressing a frame only to inflate it again for Via.
+    private void writeViaPacket(NetworkBuffer buffer, ConnectionState state, ServerPacket packet, int compressionThreshold) {
+        final NetworkBuffer scratch = PacketVanilla.PACKET_POOL.get();
+        try {
+            // A scratch smaller than the output buffer would fail on packets the output could hold.
+            if (scratch.capacity() < buffer.capacity()) scratch.resize(buffer.capacity());
+            @SuppressWarnings("unchecked") // ConnectionState and PacketRegistry are in sync
+            final PacketRegistry<ServerPacket> registry = (PacketRegistry<ServerPacket>) PacketVanilla.SERVER_PACKET_PARSER.stateRegistry(state);
+            final PacketRegistry.PacketInfo<ServerPacket> info = registry.packetInfo(packet);
+            scratch.write(NetworkBuffer.VAR_INT, info.id());
+            scratch.write(info.serializer(), packet);
+            final ViaConnection.ClientboundResult result = viaConnection.transformClientbound(scratch, 0, scratch.writeIndex());
+            // Packets Via injected while handling this one must reach the client first.
+            for (byte[] injected : result.injectedBefore()) writeFramedBytes(buffer, injected, compressionThreshold);
+            if (result.output() != null) writeFramedBytes(buffer, result.output(), compressionThreshold);
+        } finally {
+            PacketVanilla.PACKET_POOL.add(scratch);
+        }
+    }
+
+    private static void writeFramedBytes(NetworkBuffer buffer, byte[] bytes, int compressionThreshold) {
+        final NetworkBuffer content = NetworkBuffer.wrap(bytes, 0, bytes.length, buffer.registries());
+        PacketWriting.writeFramedRaw(buffer, content, 0, bytes.length, compressionThreshold);
     }
 
     private boolean writeBuffer(NetworkBuffer buffer, NetworkBuffer body, long index, long length) {

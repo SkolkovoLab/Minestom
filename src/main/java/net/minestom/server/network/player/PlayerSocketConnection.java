@@ -476,6 +476,7 @@ public class PlayerSocketConnection extends PlayerConnection implements ViaPacke
     }
 
     private boolean writePacketSync(NetworkBuffer buffer, SendablePacket packet, boolean compressed, boolean via) {
+        final SendablePacket original = packet;
         final Player player = getPlayer();
         final ConnectionState state = getServerState();
         if (player != null) {
@@ -504,22 +505,22 @@ public class PlayerSocketConnection extends PlayerConnection implements ViaPacke
                     if (nextState != state) setServerState(nextState);
 
                     if (via) {
-                        writeViaPacket(buffer, state, serverPacket, compressionThreshold);
+                        writeViaPacket(buffer, state, serverPacket, compressionThreshold, original);
                     } else {
                         PacketWriting.writeFramedPacket(buffer, state, serverPacket, compressionThreshold);
                     }
                     yield true;
                 }
                 case FramedPacket framedPacket when via -> {
-                    writeViaPacket(buffer, state, framedPacket.packet(), compressionThreshold);
+                    writeViaPacket(buffer, state, framedPacket.packet(), compressionThreshold, original);
                     yield true;
                 }
                 case CachedPacket cachedPacket when via -> {
-                    writeViaPacket(buffer, state, cachedPacket.packet(state), compressionThreshold);
+                    writeViaPacket(buffer, state, cachedPacket.packet(state), compressionThreshold, original);
                     yield true;
                 }
                 case LazyPacket lazyPacket when via -> {
-                    writeViaPacket(buffer, state, lazyPacket.packet(), compressionThreshold);
+                    writeViaPacket(buffer, state, lazyPacket.packet(), compressionThreshold, original);
                     yield true;
                 }
                 case FramedPacket framedPacket -> {
@@ -552,24 +553,43 @@ public class PlayerSocketConnection extends PlayerConnection implements ViaPacke
         }
     }
 
+    // Write-thread only. Via is stateful, so a packet whose frame did not fit the output buffer must not be
+    // translated again when it is retried on the next flush: its result is kept until it is written.
+    private SendablePacket viaPendingFor;
+    private ViaConnection.ClientboundResult viaPending;
+
     // Serializes the packet uncompressed, translates it, and frames/compresses the result once straight
     // into the output buffer; avoids compressing a frame only to inflate it again for Via.
-    private void writeViaPacket(NetworkBuffer buffer, ConnectionState state, ServerPacket packet, int compressionThreshold) {
-        final NetworkBuffer scratch = PacketVanilla.PACKET_POOL.get();
+    private void writeViaPacket(NetworkBuffer buffer, ConnectionState state, ServerPacket packet,
+                                int compressionThreshold, SendablePacket sendable) {
+        ViaConnection.ClientboundResult result = viaPendingFor == sendable ? viaPending : null;
+        if (result == null) {
+            result = translateViaPacket(buffer, state, packet);
+            viaPendingFor = sendable;
+            viaPending = result;
+        }
+        // Packets Via injected while handling this one must reach the client first.
+        for (byte[] injected : result.injectedBefore()) writeFramedBytes(buffer, injected, compressionThreshold);
+        if (result.output() != null) writeFramedBytes(buffer, result.output(), compressionThreshold);
+        viaPendingFor = null;
+        viaPending = null;
+    }
+
+    private ViaConnection.ClientboundResult translateViaPacket(NetworkBuffer buffer, ConnectionState state, ServerPacket packet) {
+        final NetworkBuffer pooled = PacketVanilla.PACKET_POOL.get();
+        // A scratch smaller than the output buffer would fail on packets the output could hold; the output may
+        // have been grown for a big packet, so use a one-off buffer rather than inflating the pool.
+        final boolean oneOff = pooled.capacity() < buffer.capacity();
+        final NetworkBuffer scratch = oneOff ? NetworkBuffer.staticBuffer(buffer.capacity(), MinecraftServer.process()) : pooled;
         try {
-            // A scratch smaller than the output buffer would fail on packets the output could hold.
-            if (scratch.capacity() < buffer.capacity()) scratch.resize(buffer.capacity());
             @SuppressWarnings("unchecked") // ConnectionState and PacketRegistry are in sync
             final PacketRegistry<ServerPacket> registry = (PacketRegistry<ServerPacket>) PacketVanilla.SERVER_PACKET_PARSER.stateRegistry(state);
             final PacketRegistry.PacketInfo<ServerPacket> info = registry.packetInfo(packet);
             scratch.write(NetworkBuffer.VAR_INT, info.id());
             scratch.write(info.serializer(), packet);
-            final ViaConnection.ClientboundResult result = viaConnection.transformClientbound(scratch, 0, scratch.writeIndex());
-            // Packets Via injected while handling this one must reach the client first.
-            for (byte[] injected : result.injectedBefore()) writeFramedBytes(buffer, injected, compressionThreshold);
-            if (result.output() != null) writeFramedBytes(buffer, result.output(), compressionThreshold);
+            return viaConnection.transformClientbound(scratch, 0, scratch.writeIndex());
         } finally {
-            PacketVanilla.PACKET_POOL.add(scratch);
+            PacketVanilla.PACKET_POOL.add(pooled);
         }
     }
 

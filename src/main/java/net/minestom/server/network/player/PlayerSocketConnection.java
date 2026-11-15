@@ -31,18 +31,24 @@ import net.minestom.server.network.packet.client.login.ClientLoginPluginResponse
 import net.minestom.server.network.packet.client.login.ClientLoginStartPacket;
 import net.minestom.server.network.packet.client.status.StatusRequestPacket;
 import net.minestom.server.network.packet.server.*;
+import net.minestom.server.network.packet.server.common.DisconnectPacket;
+import net.minestom.server.network.packet.server.login.LoginDisconnectPacket;
 import net.minestom.server.network.packet.server.login.SetCompressionPacket;
 import net.minestom.server.utils.collection.ConcurrentMessageQueues;
 import net.minestom.server.utils.validate.Check;
+import net.kyori.adventure.text.serializer.plain.PlainTextComponentSerializer;
 import org.jctools.queues.MessagePassingQueue;
 import org.jetbrains.annotations.ApiStatus;
 import org.jetbrains.annotations.Nullable;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 
 import javax.crypto.Cipher;
 import javax.crypto.SecretKey;
 import java.io.EOFException;
 import java.io.IOException;
 import java.net.SocketAddress;
+import java.nio.ByteBuffer;
 import java.nio.channels.SocketChannel;
 import java.util.Collection;
 import java.util.Objects;
@@ -50,6 +56,7 @@ import java.util.Set;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.concurrent.locks.LockSupport;
 import java.util.zip.DataFormatException;
 
@@ -74,12 +81,16 @@ public class PlayerSocketConnection extends PlayerConnection implements ViaPacke
             ClientFinishConfigurationPacket.class // Enter play state
     );
 
+    private static final Logger LOGGER = LoggerFactory.getLogger(PlayerSocketConnection.class);
+
     // Pause taken by the write loop when the socket cannot accept more data, instead of retrying immediately.
     private static final long WRITE_BACKOFF_NANOS = TimeUnit.MILLISECONDS.toNanos(
             Long.getLong("minestom.write-backoff-millis", 5));
 
     private final SocketChannel channel;
     private final AtomicBoolean channelClosed = new AtomicBoolean();
+    // First recorded reason the connection ended, logged on close.
+    private final AtomicReference<String> closeReason = new AtomicReference<>();
     private SocketAddress remoteAddress;
 
     //Could be null. Only used for Mojang Auth
@@ -127,7 +138,7 @@ public class PlayerSocketConnection extends PlayerConnection implements ViaPacke
         this(channel, remoteAddress, readThread, writeThread, false);
     }
 
-    public void read(PacketParser<ClientPacket> packetParser) throws IOException {
+    public void read(PacketParser<ClientPacket> packetParser) throws IOException, DataFormatException {
         NetworkBuffer readBuffer = this.readBuffer;
         final long writeIndex = readBuffer.writeIndex();
         final int length = readBuffer.readChannel(channel);
@@ -144,22 +155,16 @@ public class PlayerSocketConnection extends PlayerConnection implements ViaPacke
         return compressionStart != Long.MAX_VALUE;
     }
 
-    private void processPackets(NetworkBuffer readBuffer, PacketParser<ClientPacket> packetParser) {
+    private void processPackets(NetworkBuffer readBuffer, PacketParser<ClientPacket> packetParser) throws DataFormatException {
         final ConnectionState startingState = getClientState();
         final PacketReading.Result<ClientPacket> result;
-        try {
-            result = PacketReading.readPackets(
-                    readBuffer,
-                    packetParser,
-                    startingState, PacketVanilla::nextClientState,
-                    compression(),
-                    viaConnection
-            );
-        } catch (DataFormatException e) {
-            MinecraftServer.getExceptionManager().handleException(e);
-            disconnect();
-            return;
-        }
+        result = PacketReading.readPackets(
+                readBuffer,
+                packetParser,
+                startingState, PacketVanilla::nextClientState,
+                compression(),
+                viaConnection
+        );
         switch (result) {
             case PacketReading.Result.Success<ClientPacket> success -> {
                 for (PacketReading.ParsedPacket<ClientPacket> parsedPacket : success.packets()) {
@@ -169,17 +174,17 @@ public class PlayerSocketConnection extends PlayerConnection implements ViaPacke
                 readBuffer.compact();
             }
             case PacketReading.Result.Empty<ClientPacket> ignored -> {
-                // Empty
+                if (readBuffer.readIndex() > 0) readBuffer.compact();
             }
             case PacketReading.Result.Skipped<ClientPacket> ignored -> {
-                // Dropped by ViaVersion inside readPackets; nothing to do.
+                // Dropped by ViaVersion inside readPackets; the consumed bytes must still be released.
+                readBuffer.compact();
             }
             case PacketReading.Result.Failure<ClientPacket> failure -> {
-                // Resize for next read
+                // Resize for next read; if it already fits, the free space is just in front of readIndex
                 final long requiredCapacity = failure.requiredCapacity();
-                assert requiredCapacity > readBuffer.capacity() :
-                        "New capacity should be greater than the current one: " + requiredCapacity + " <= " + readBuffer.capacity();
-                readBuffer.resize(requiredCapacity);
+                if (requiredCapacity <= readBuffer.capacity()) readBuffer.compact();
+                else readBuffer.resize(requiredCapacity);
             }
         }
     }
@@ -501,6 +506,11 @@ public class PlayerSocketConnection extends PlayerConnection implements ViaPacke
         try {
             return switch (packet) {
                 case ServerPacket serverPacket -> {
+                    if (serverPacket instanceof DisconnectPacket disconnect) {
+                        setCloseReason("kick: " + PlainTextComponentSerializer.plainText().serialize(disconnect.message()));
+                    } else if (serverPacket instanceof LoginDisconnectPacket disconnect) {
+                        setCloseReason("kick: " + PlainTextComponentSerializer.plainText().serialize(disconnect.kickMessage()));
+                    }
                     var nextState = PacketVanilla.nextServerState(serverPacket, state);
                     if (nextState != state) setServerState(nextState);
 
@@ -727,6 +737,7 @@ public class PlayerSocketConnection extends PlayerConnection implements ViaPacke
      */
     public void closeChannel() {
         if (!channelClosed.compareAndSet(false, true)) return;
+        logClose();
         try {
             channel.close();
         } catch (IOException ignored) {
@@ -734,6 +745,54 @@ public class PlayerSocketConnection extends PlayerConnection implements ViaPacke
         } finally {
             final ViaConnection viaConnection = this.viaConnection;
             if (viaConnection != null) viaConnection.close();
+        }
+    }
+
+    /**
+     * Records why the connection ended; only the first reason is kept.
+     */
+    public void setCloseReason(String reason) {
+        closeReason.compareAndSet(null, reason);
+    }
+
+    private void logClose() {
+        try {
+            final Player player = getPlayer();
+            final GameProfile profile = this.gameProfile;
+            final String who = player != null ? player.getUsername() + "/" + player.getUuid()
+                    : profile != null ? profile.name() + "/" + profile.uuid()
+                    : String.valueOf(loginUsername);
+            final ViaConnection via = this.viaConnection;
+            final String version = via != null ? String.valueOf(via.clientVersion()) : "n/a";
+            LOGGER.info("Connection closed: remote={} player={} clientState={} serverState={} version={} reason={}",
+                    remoteAddress, who, getClientState(), getServerState(), version, closeReason.get());
+        } catch (RuntimeException e) {
+            LOGGER.warn("Failed to log connection close", e);
+        }
+    }
+
+    /**
+     * Kicks with a reason when the state has a disconnect packet; always disconnects.
+     */
+    public void kickOnError(String message) {
+        final ConnectionState state = getServerState();
+        if (state == ConnectionState.LOGIN || state == ConnectionState.CONFIGURATION || state == ConnectionState.PLAY) {
+            kick(net.kyori.adventure.text.Component.text(message));
+        } else {
+            disconnect();
+        }
+    }
+
+    /**
+     * Reads and discards incoming bytes until EOF or the channel is closed.
+     * Closing with unread data in the receive queue makes the kernel send RST, which drops our disconnect packet.
+     */
+    public void drainInput() {
+        final ByteBuffer scratch = ByteBuffer.allocate(8192);
+        try {
+            while (channel.read(scratch) != -1) scratch.clear();
+        } catch (IOException ignored) {
+            // Closed by the watchdog or reset by the peer: nothing left to drain.
         }
     }
 

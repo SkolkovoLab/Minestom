@@ -30,7 +30,7 @@ import static net.minestom.server.ServerFlag.HAPROXY_ENABLED;
 public final class Server {
     private static final Logger log = LoggerFactory.getLogger(Server.class);
     // How long a half-closed connection may wait for the client to answer our FIN before we close anyway.
-    private static final long CLOSE_LINGER_MILLIS = Long.getLong("minestom.close-linger-millis", 10_000);
+    private static final long CLOSE_LINGER_MILLIS = Long.getLong("minestom.close-linger-millis", 30_000);
 
     private volatile boolean stop;
 
@@ -151,17 +151,28 @@ public final class Server {
                     // Read & process packets
                     connection.read(packetParser);
                 } catch (ClosedChannelException ignored) {
+                    connection.setCloseReason("channel closed locally");
                     break; // We closed the socket during read, just exit.
                 } catch (EOFException e) {
+                    connection.setCloseReason("client EOF");
                     connection.disconnect();
                     break;
                 } catch (Throwable e) {
                     boolean isExpected = e instanceof SocketException && "Connection reset".equals(e.getMessage());
-                    if (!isExpected) MinecraftServer.getExceptionManager().handleException(e);
-                    connection.disconnect();
+                    if (isExpected) {
+                        connection.setCloseReason("client reset");
+                        connection.disconnect();
+                    } else {
+                        MinecraftServer.getExceptionManager().handleException(e);
+                        connection.setCloseReason("read error: " + e.getClass().getSimpleName() + ": " + e.getMessage());
+                        connection.kickOnError("Internal server error: " + e.getClass().getSimpleName());
+                        // Keep draining until the client closes after our FIN, so close() does not turn into RST.
+                        connection.drainInput();
+                    }
                     break;
                 }
             }
+            if (stop) connection.setCloseReason("server stop");
         } finally {
             // The reader is the only thread that drains the receive queue, so it is the only one that can
             // close without leaving unread bytes behind. Closing with bytes still queued makes the kernel
@@ -174,27 +185,33 @@ public final class Server {
     private void playerWriteLoop(PlayerSocketConnection connection) {
         Check.notNull(connection, "connection cannot be null");
         while (!stop) {
+            boolean failed = false;
             try {
                 connection.flushSync();
             } catch (ClosedChannelException ignored) {
                 break; // We closed the socket during write, just exit.
             } catch (EOFException e) {
+                connection.setCloseReason("write error: EOFException");
                 connection.disconnect();
                 break;
             } catch (Throwable e) {
                 boolean isExpected = e instanceof IOException && "Broken pipe".equals(e.getMessage());
                 if (!isExpected) MinecraftServer.getExceptionManager().handleException(e);
 
+                connection.setCloseReason("write error: " + e.getClass().getSimpleName() + ": " + e.getMessage());
                 connection.disconnect();
-                break;
+                failed = true;
             }
-            if (!connection.isOnline()) {
+            if (failed || !connection.isOnline()) {
                 try {
-                    connection.flushSync();
+                    if (!failed) connection.flushSync();
                     // Half-close only: FIN lets the client read everything we just flushed, including the
                     // disconnect reason. The reader closes for real once the client answers.
                     connection.finishOutput();
-                    closeWatchdog.schedule(connection::closeChannel, CLOSE_LINGER_MILLIS, TimeUnit.MILLISECONDS);
+                    closeWatchdog.schedule(() -> {
+                        connection.setCloseReason("close linger expired, client did not close");
+                        connection.closeChannel();
+                    }, CLOSE_LINGER_MILLIS, TimeUnit.MILLISECONDS);
                     break;
                 } catch (IOException e) {
                     connection.closeChannel();

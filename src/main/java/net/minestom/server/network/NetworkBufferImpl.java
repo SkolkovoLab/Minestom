@@ -307,6 +307,8 @@ final class NetworkBufferImpl implements NetworkBuffer {
             deflater.setInput(input);
             deflater.finish();
             final int bytes = deflater.deflate(outputBuffer);
+            // Out of room: a truncated stream would be framed with the full declared size and kill the client.
+            if (!deflater.finished()) throw new IndexOutOfBoundsException("Compressed data does not fit the output buffer");
             output.advanceWrite(bytes);
             return bytes;
         } finally {

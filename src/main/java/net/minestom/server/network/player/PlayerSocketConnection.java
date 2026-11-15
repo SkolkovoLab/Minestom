@@ -684,7 +684,8 @@ public class PlayerSocketConnection extends PlayerConnection implements ViaPacke
             final long start = buffer.writeIndex();
             final boolean compressed = sentPacketCounter.get() > compressionStart;
             final int compressionThreshold = compressed ? MinecraftServer.getCompressionThreshold() : 0;
-            buffer.ensureWritable(idAndData.length + 15); // headroom for length + data-length + id varints
+            // Headroom for the varint headers plus deflate's worst-case growth on incompressible data.
+            buffer.ensureWritable(idAndData.length + (idAndData.length >> 10) + 32);
             final NetworkBuffer content = NetworkBuffer.wrap(idAndData, 0, idAndData.length);
             PacketWriting.writeFramedRaw(buffer, content, 0, idAndData.length, compressionThreshold);
             final long length = buffer.writeIndex() - start;

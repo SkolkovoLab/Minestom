@@ -10,13 +10,11 @@ import org.jetbrains.annotations.UnknownNullability;
 import javax.crypto.Cipher;
 import javax.crypto.ShortBufferException;
 import java.io.*;
-import java.lang.ref.Cleaner;
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
 import java.nio.channels.ReadableByteChannel;
 import java.nio.channels.SocketChannel;
 import java.util.Objects;
-import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.Consumer;
 import java.util.zip.DataFormatException;
 import java.util.zip.Deflater;
@@ -25,10 +23,12 @@ import java.util.zip.Inflater;
 import static net.minestom.server.network.NetworkBufferUnsafe.*;
 
 final class NetworkBufferImpl implements NetworkBuffer {
-    private static final Cleaner CLEANER = Cleaner.create();
     private static final long DUMMY_ADDRESS = -1;
 
-    private final BufferCleaner state;
+    // Memory is owned by a direct ByteBuffer rather than raw Unsafe.allocateMemory: the JDK counts it against
+    // MaxDirectMemorySize and forces a GC when that runs out. Raw malloc was invisible to the GC, so garbage
+    // buffers piled up to gigabytes between collections and the container got OOM-killed. Null for dummy buffers.
+    private @Nullable ByteBuffer memory;
     // Address may be -1 if the buffer is a dummy buffer
     // Dummy buffers are used for size calculations and do not have memory allocated
     private long address, capacity;
@@ -43,26 +43,25 @@ final class NetworkBufferImpl implements NetworkBuffer {
 
     ByteBuffer nioBuffer = null;
 
-    NetworkBufferImpl(long address, long capacity,
+    NetworkBufferImpl(@Nullable ByteBuffer memory, long capacity,
                       long readIndex, long writeIndex,
                       @Nullable AutoResize autoResize,
                       @Nullable Registries registries) {
-        this.address = address;
+        this.memory = memory;
+        this.address = memory != null ? addressOf(memory) : DUMMY_ADDRESS;
         this.capacity = capacity;
         this.readIndex = readIndex;
         this.writeIndex = writeIndex;
         this.autoResize = autoResize;
         this.registries = registries;
-
-        this.state = new BufferCleaner(new AtomicLong(address));
-        if (address != DUMMY_ADDRESS) CLEANER.register(this, state);
     }
 
-    private record BufferCleaner(AtomicLong address) implements Runnable {
-        @Override
-        public void run() {
-            UNSAFE.freeMemory(address.get());
-        }
+    private static ByteBuffer allocate(long size) {
+        return ByteBuffer.allocateDirect(Math.toIntExact(size));
+    }
+
+    private static long addressOf(ByteBuffer buffer) {
+        return UNSAFE.getLong(buffer, ADDRESS_OFFSET);
     }
 
     @Override
@@ -200,10 +199,12 @@ final class NetworkBufferImpl implements NetworkBuffer {
         assertReadOnly();
         if (newSize < capacity) throw new IllegalArgumentException("New size is smaller than the current size");
         if (newSize == capacity) throw new IllegalArgumentException("New size is the same as the current size");
-        final long newAddress = UNSAFE.reallocateMemory(address, newSize);
+        final ByteBuffer newMemory = allocate(newSize);
+        final long newAddress = addressOf(newMemory);
+        UNSAFE.copyMemory(address, newAddress, capacity);
+        this.memory = newMemory;
         this.address = newAddress;
         this.capacity = newSize;
-        this.state.address.set(newAddress);
     }
 
     @Override
@@ -239,13 +240,10 @@ final class NetworkBufferImpl implements NetworkBuffer {
     public NetworkBuffer copy(long index, long length, long readIndex, long writeIndex) {
         assertDummy();
         Objects.checkFromIndexSize(index, length, capacity);
-        final long newAddress = UNSAFE.allocateMemory(length);
-        if (newAddress == 0) {
-            throw new OutOfMemoryError("Failed to allocate memory");
-        }
-        UNSAFE.copyMemory(address + index, newAddress, length);
+        final ByteBuffer newMemory = allocate(length);
+        UNSAFE.copyMemory(address + index, addressOf(newMemory), length);
         return new NetworkBufferImpl(
-                newAddress, length,
+                newMemory, length,
                 readIndex, writeIndex,
                 autoResize, registries);
     }
@@ -544,9 +542,8 @@ final class NetworkBufferImpl implements NetworkBuffer {
 
         @Override
         public NetworkBuffer build() {
-            final long address = UNSAFE.allocateMemory(initialSize);
             return new NetworkBufferImpl(
-                    address, initialSize,
+                    allocate(initialSize), initialSize,
                     0, 0,
                     autoResize, registries);
         }
@@ -556,7 +553,7 @@ final class NetworkBufferImpl implements NetworkBuffer {
         // Dummy buffer with no memory allocated
         // Useful for size calculations
         return new NetworkBufferImpl(
-                DUMMY_ADDRESS, Long.MAX_VALUE,
+                null, Long.MAX_VALUE,
                 0, 0,
                 null, registries);
     }

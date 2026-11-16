@@ -470,7 +470,7 @@ public class PlayerSocketConnection extends PlayerConnection implements ViaPacke
         final int compressionThreshold = compressed ? MinecraftServer.getCompressionThreshold() : 0;
         final long savedReadIndex = buffer.readIndex();
         // Growable: a translation that outgrows the output must not be lost halfway through.
-        final NetworkBuffer scratch = NetworkBuffer.resizableBuffer(Math.max(256, end - start), MinecraftServer.process());
+        final NetworkBuffer scratch = viaScratch();
         NetworkBuffer decompressed = null;
         try {
             long cursor = start;
@@ -630,7 +630,7 @@ public class PlayerSocketConnection extends PlayerConnection implements ViaPacke
                                 int compressionThreshold, SendablePacket sendable) {
         ViaConnection.ClientboundResult result = viaPendingFor == sendable ? viaPending : null;
         if (result == null) {
-            result = translateViaPacket(buffer, state, packet);
+            result = translateViaPacket(state, packet);
             viaPendingFor = sendable;
             viaPending = result;
         }
@@ -641,22 +641,28 @@ public class PlayerSocketConnection extends PlayerConnection implements ViaPacke
         viaPending = null;
     }
 
-    private ViaConnection.ClientboundResult translateViaPacket(NetworkBuffer buffer, ConnectionState state, ServerPacket packet) {
-        final NetworkBuffer pooled = PacketVanilla.PACKET_POOL.get();
-        // A scratch smaller than the output buffer would fail on packets the output could hold; the output may
-        // have been grown for a big packet, so use a one-off buffer rather than inflating the pool.
-        final boolean oneOff = pooled.capacity() < buffer.capacity();
-        final NetworkBuffer scratch = oneOff ? NetworkBuffer.staticBuffer(buffer.capacity(), MinecraftServer.process()) : pooled;
-        try {
-            @SuppressWarnings("unchecked") // ConnectionState and PacketRegistry are in sync
-            final PacketRegistry<ServerPacket> registry = (PacketRegistry<ServerPacket>) PacketVanilla.SERVER_PACKET_PARSER.stateRegistry(state);
-            final PacketRegistry.PacketInfo<ServerPacket> info = registry.packetInfo(packet);
-            scratch.write(NetworkBuffer.VAR_INT, info.id());
-            scratch.write(info.serializer(), packet);
-            return viaConnection.transformClientbound(scratch, 0, scratch.writeIndex());
-        } finally {
-            PacketVanilla.PACKET_POOL.add(pooled);
+    private ViaConnection.ClientboundResult translateViaPacket(ConnectionState state, ServerPacket packet) {
+        final NetworkBuffer scratch = viaScratch();
+        @SuppressWarnings("unchecked") // ConnectionState and PacketRegistry are in sync
+        final PacketRegistry<ServerPacket> registry = (PacketRegistry<ServerPacket>) PacketVanilla.SERVER_PACKET_PARSER.stateRegistry(state);
+        final PacketRegistry.PacketInfo<ServerPacket> info = registry.packetInfo(packet);
+        scratch.write(NetworkBuffer.VAR_INT, info.id());
+        scratch.write(info.serializer(), packet);
+        return viaConnection.transformClientbound(scratch, 0, scratch.writeIndex());
+    }
+
+    private static final long VIA_SCRATCH_RETAIN = 256 * 1024;
+    // Write-thread only. NetworkBuffer memory is malloc'd and freed only when GC collects the wrapper, so a
+    // buffer per Via packet piled up gigabytes of native memory between GCs (container OOM-kills).
+    private NetworkBuffer viaScratch;
+
+    private NetworkBuffer viaScratch() {
+        NetworkBuffer scratch = this.viaScratch;
+        if (scratch == null || scratch.capacity() > VIA_SCRATCH_RETAIN) {
+            scratch = NetworkBuffer.resizableBuffer(ServerFlag.POOLED_BUFFER_SIZE, MinecraftServer.process());
+            this.viaScratch = scratch;
         }
+        return scratch.clear();
     }
 
     private static void writeFramedBytes(NetworkBuffer buffer, byte[] bytes, int compressionThreshold) {

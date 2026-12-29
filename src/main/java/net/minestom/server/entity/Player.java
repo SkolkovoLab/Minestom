@@ -2152,6 +2152,10 @@ public class Player extends LivingEntity implements CommandSender, HoverEventSou
      * @param packet the packet to add in the queue
      */
     public void addPacketToQueue(ClientPacket packet) {
+        enqueuePacket(packet);
+    }
+
+    protected final boolean enqueuePacket(ClientPacket packet) {
         MessagePassingQueue<ClientPacket> packetQueue;
         if (playerConnection.getClientState() != ConnectionState.PLAY)
             packetQueue = packets;
@@ -2162,6 +2166,7 @@ public class Player extends LivingEntity implements CommandSender, HoverEventSou
         if (!success && packetQueue == playPackets && packetOverflow.compareAndSet(false, true)) {
             LOGGER.warn("Packet queue overflow for {} ({} queued), dropping packets until it drains", getUsername(), playPackets.size());
         }
+        return success;
     }
 
     // Set by the reader thread while the play queue overflows; the rollback runs from the tick once it drains.
@@ -2177,9 +2182,21 @@ public class Player extends LivingEntity implements CommandSender, HoverEventSou
 
     @ApiStatus.Internal
     public void interpretPlayPacketQueue() {
-        final PacketListenerManager manager = MinecraftServer.getPacketListenerManager();
-        // This method is NOT thread-safe
-        this.playPackets.drain(this::processPlayPacket, ServerFlag.PLAYER_PACKET_PER_TICK);
+        remainingPlayPackets = ServerFlag.PLAYER_PACKET_PER_TICK;
+        drainPlayPacketsThrough(null);
+    }
+
+    // Only the ordinary tick replenishes the budget. Early passes run on the same thread.
+    private int remainingPlayPackets = ServerFlag.PLAYER_PACKET_PER_TICK;
+
+    protected final void drainPlayPacketsThrough(@Nullable ClientPacket last) {
+        while (remainingPlayPackets > 0) {
+            ClientPacket packet = playPackets.poll();
+            if (packet == null) break;
+            remainingPlayPackets--;
+            processPlayPacket(packet);
+            if (packet == last) break;
+        }
         // Dropped packets may have been movement, teleport confirms, slot changes: resync the client. Done only
         // after the queue drained so stale queued packets cannot undo it.
         if (packetOverflow.get() && playPackets.isEmpty()) {

@@ -91,7 +91,7 @@ public abstract class Instance implements Block.Getter, Block.Setter, Biome.Gett
             .build();
     private static final Logger logger = LoggerFactory.getLogger(Instance.class);
     private static final AtomicInteger instanceIdCounter = new AtomicInteger();
-    private boolean registered;
+    private volatile boolean registered;
 
     private final RegistryKey<DimensionType> dimensionType;
     private final DimensionType cachedDimensionType; // Cached to prevent self-destruction if the registry is changed, and to avoid the lookups.
@@ -144,7 +144,7 @@ public abstract class Instance implements Block.Getter, Block.Setter, Biome.Gett
 
     // the explosion supplier
     private ExplosionSupplier explosionSupplier;
-    private InstanceThread thread;
+    private volatile InstanceThread thread;
 
     int tickTime = -1;
 
